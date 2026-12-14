@@ -1,4 +1,4 @@
-# SQLite backend (v1.22.0)
+# SQLite backend (v1.23.0)
 
 `index.php` remains the only production application file. MySQL and MariaDB continue to use `mysqli`, including their existing administration tools. SQLite uses PHP's `PDO_SQLite` extension; **PDO MySQL is not used**. The SQLite adapter buffers query results, like the existing buffered MySQL path.
 
@@ -61,7 +61,25 @@ Open **Database → Create table** to define a new ordinary SQLite table. The ap
 
 The confirmation uses a single-use, session-held definition scoped to the canonical SQLite file, with a 15-minute expiry and at most five pending previews. It ignores posted SQL, revalidates before execution, requires CSRF and confirmation, and never uses DROP, ALTER or IF NOT EXISTS. Existing objects are not replaced. Editing the form hides the old confirmation and requires a new preview. Missing end-of-form markers reject truncated requests instead of silently creating fewer columns. Invalid definitions retain form values for correction.
 
-This first wizard is **creation only**. Existing-table rebuilds/migrations, custom declared types, generated columns, composite UNIQUE/foreign-key constraints, custom conflict clauses and standalone indexes remain SQL-editor operations. SQLite's native runtime rules still apply: for example, STRICT excludes NUMERIC and NOCASE folds ASCII only. Ordinary tables use SQLite's normal affinity rules.
+Custom declared types, generated columns, composite UNIQUE or foreign-key constraints, custom conflict clauses and standalone indexes remain SQL-editor operations. SQLite's native runtime rules apply. For example, STRICT excludes NUMERIC and NOCASE folds ASCII only.
+
+## Visual schema editing (v1.23.0)
+
+Open **Database → Structure** for an ordinary table. Choose one change, select **Preview SQL** and review the filename, target table, exact SQL and dependencies. To apply it, tick the confirmation box and select **Confirm and apply change**. The updated Structure page opens after success. Editing a field hides the confirmation until you preview again.
+
+| Action | SQLite version | Scope |
+| --- | --- | --- |
+| Add column | 3.2.0+ | Append one column with a supported type, optional collation, NOT NULL and a literal default. |
+| Rename column | 3.25.0+ | Choose an existing, non-generated column and enter a new name. |
+| Rename table | 3.26.0+ | The editor requires modern SQLite reference rewriting for foreign keys, triggers and views. |
+
+The editor uses the connected SQLite library version. Renames require legacy ALTER mode to be off. Each operation generates one [native ALTER TABLE statement](https://www.sqlite.org/lang_altertable.html). The editor never rebuilds a table or copies data. It excludes views, internal objects, virtual tables and their shadow tables. Before SQLite 3.37, tables with a virtual table's name followed by an underscore are also excluded as possible shadow tables.
+
+**Adding a column.** Existing rows read the new default, or NULL when no default is set. Choose no default, NULL, literal text (including an empty string) or a finite number. NOT NULL requires text or a number even on empty tables. On STRICT tables the editor excludes NUMERIC, requires matching literal types and checks that INTEGER defaults fit a signed 64-bit integer. New names cannot hide implicit row identifiers. Use manual SQL for operations outside this subset, including drops, type or constraint changes, generated columns, keys, CHECK, REFERENCES and expression defaults.
+
+**Review dependencies before applying.** The preview lists indexes, inbound and outbound foreign keys and possible view and trigger dependencies, including views of views. SQL text matches are approximate. SQLite may reject a rename at execution time. Before commit, the editor asks SQLite to compile queries against matched views and statements that would activate matched triggers. It never executes those queries or fires the triggers. A compilation error rolls back the change. Renames with possible virtual-table module references are blocked. Review implicit dependencies such as `SELECT *`, `NATURAL JOIN` and positional inserts. A statement can still compile with different semantics. Saved searches, profile settings and external application code are outside SQLite's schema and are not rewritten.
+
+**Preview protection.** The preview uses a read transaction and `EXPLAIN`. Up to five pending schema edits per session expire after 15 minutes. Both POSTs require CSRF protection. The single-use token binds the change to the current login, canonical file, table and operation. Execution ignores submitted SQL. After acquiring a write lock with `BEGIN IMMEDIATE`, the editor compares the file identity, SQLite version, schema version and schema definitions, then validates and regenerates the SQL. A change anywhere in the schema requires a fresh preview. Ordinary row changes do not invalidate it. A failed confirmed attempt also requires a new preview.
 
 ## Import, export and restore
 
@@ -84,7 +102,7 @@ This is the first usable SQLite backend, not full feature parity.
 | Area | SQLite behavior in this release |
 | --- | --- |
 | Visual table creation | Guided column cards, constraints, SQL preview and explicit confirmation (see above). |
-| Visual alter table and standalone index/constraint editors | Use native SQLite DDL in SQL command. No automatic table-rebuild migration tool. |
+| Visual table editing | Rename a table or column, or append a column. Use SQL for other changes and standalone indexes or constraints. |
 | Virtual-table SQL backups and external dump dialects | Native ordinary-table dumps/restores are supported; virtual-table SQL backups and arbitrary external PRAGMA/transaction wrappers remain unsupported. |
 | Visual query builder and schema diagram | Hidden; table filters/aggregates and SQL command remain available. |
 | Dedicated view/trigger editors | Hidden; definitions are inspected in Structure and can be managed using SQL. |
@@ -104,6 +122,7 @@ php -l index.php
 php tests/database_backends.php sqlite
 php tests/sqlite_tools.php
 php tests/sqlite_create_table.php
+php tests/sqlite_alter_table.php
 python3 tests/http_sqlite.py
 
 # Dedicated disposable test server: requires CREATE/DROP DATABASE privileges.
@@ -113,7 +132,7 @@ MS_TEST_HOST=127.0.0.1 MS_TEST_PORT=3306 MS_TEST_USER=root \
 
 The MySQL runner creates and removes a randomly named `ms_backend_test_*` database and runs the existing embedded diagnostic suite, which creates its own randomly named disposable database. It never selects a user database. The SQLite runner uses a private temporary directory; the HTTP runner copies the single production file into a temporary web root and tests login, browsing, CRUD, SQL, CSRF and unsupported-route guards.
 
-The GitHub Actions matrix runs PHP 7.4, 8.3, 8.4 and 8.5 against MySQL 8.0 and MariaDB 10.11, plus SQLite and the HTTP flow on every job. The tools suite covers storage-class/64-bit round trips, schema objects, generated fields, FK-safe atomic restore, per-row trigger rollback, transaction-level import failure, token isolation and disposable diagnostics. HTTP tests cover the format × ZIP × filter × scope export matrix, mapped imports, rejected-row downloads, restore confirmation/rollback and grid/SQL-editor Explain. The creation suite covers preview isolation, typed defaults, identifier escaping, ordered/composite keys, constraints, STRICT version gates, invalid expressions and single-use file-scoped confirmations. HTTP checks cover form rendering, CSRF, truncated/nested input, preview/confirmation, retained input, escaping, column order and blocked legacy MySQL DDL routes. Runtime deprecations fail the CLI regression runs; the HTTP flow checks for PHP diagnostics with `E_ALL` enabled. See [PHP compatibility](PHP_COMPATIBILITY.md) for the v1.20.1 changes and additional checks.
+The GitHub Actions matrix runs PHP 7.4, 8.3, 8.4 and 8.5 against MySQL 8.0 and MariaDB 10.11, plus SQLite and the HTTP flow on every job. The tools suite covers storage-class/64-bit round trips, schema objects, generated fields, FK-safe atomic restore, per-row trigger rollback, transaction-level import failure, token isolation and disposable diagnostics. HTTP tests cover the format × ZIP × filter × scope export matrix, mapped imports, rejected-row downloads, restore confirmation/rollback and grid/SQL-editor Explain. The creation suite covers preview isolation, typed defaults, identifier escaping, ordered/composite keys, constraints, STRICT version gates, invalid expressions and single-use file-scoped confirmations. HTTP checks cover form rendering, CSRF, truncated/nested input, preview/confirmation, retained input, escaping, column order and blocked legacy MySQL DDL routes. The ALTER suite covers version gates, object restrictions, literal defaults, dependency preservation and rollback, concurrent DDL and data writes, SQL quoting, file replacement and confirmation scope. HTTP checks exercise the three forms, exact SQL, CSRF, stale tokens, login changes and redirects. Runtime deprecations fail the CLI regression runs; the HTTP flow checks for PHP diagnostics with `E_ALL` enabled. See [PHP compatibility](PHP_COMPATIBILITY.md) for the v1.20.1 changes and additional checks.
 
 ### Locally verified runtime matrix (20 October 2026)
 

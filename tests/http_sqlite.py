@@ -174,6 +174,95 @@ with tempfile.TemporaryDirectory(prefix='ms-http-') as temporary:
     for action in ['create_table','alter_table','add_column','drop_table']:
       status, html = request('?page=create_table', {'action':action,'csrf':csrf,'name':'items','confirm_name':'items'})
       check('not yet available for SQLite' in html and len(rows()) == 3, 'MySQL DDL action stays guarded: ' + action)
+
+    # Use a populated ordinary table so changes to the schema and pre-existing values are observable.
+    with sqlite3.connect(fixture) as connection:
+      connection.execute('CREATE TABLE alter_http(id INTEGER PRIMARY KEY, label TEXT)')
+      connection.execute("INSERT INTO alter_http VALUES (1,'original')")
+    structure = '?page=structure&table=alter_http'
+    status, html = request(structure)
+    edits = ['add_column','rename_column','rename_table']
+    check(status == 200 and all('edit=' + edit in html for edit in edits), 'Structure exposes the three SQLite edits')
+    for edit in edits:
+      status, html = request(structure + '&edit=' + edit)
+      check(status == 200 and 'id="msSqliteAlterForm"' in html and 'name="definition_complete"' in html and
+            'id="msSqliteAlterConfirm"' not in html, 'Structure renders the editor without confirmation: ' + edit)
+    status, html = request('?page=structure&table=item_names')
+    check(status == 200 and not any('edit=' + edit in html for edit in edits), 'Views have no schema editing links')
+
+    add_url = structure + '&edit=add_column'
+    alter = {'action':'sqlite_alter_preview','csrf':csrf,'operation':'add_column','definition_complete':'1'}
+    literal = "O'Brien <script>alert(2)</script>"
+    add = {**alter, 'columns[0][name]':'note','columns[0][type]':'TEXT','columns[0][not_null]':'1',
+           'columns[0][default_kind]':'text','columns[0][default_value]':literal}
+    before = fixture.read_bytes()
+    status, html = request(add_url, dict(add, csrf='bad'))
+    check(status == 403 and 'name="preview_token"' not in html, 'ALTER preview requires CSRF')
+    status, html = request(add_url.replace('alter_http','item_names'), add)
+    check('name="preview_token"' not in html and 'id="msSqliteAlterForm"' not in html, 'Direct ALTER preview on a view is refused')
+    truncated = dict(add)
+    del truncated['definition_complete']
+    nested = dict(add)
+    nested['columns[0][name][bad]'] = nested.pop('columns[0][name]')
+    for label, data in [('truncated', truncated), ('nested', nested), ('unsupported', dict(add, operation='drop_column'))]:
+      status, html = request(add_url, data)
+      check('name="preview_token"' not in html and fixture.read_bytes() == before, 'ALTER rejects ' + label + ' input without writing')
+
+    expected_sql = {
+      'add_column': """ADD COLUMN "note" TEXT NOT NULL DEFAULT 'O''Brien <script>alert(2)</script>';""",
+      'rename_column': 'RENAME COLUMN "label" TO "title";',
+      'rename_table': 'RENAME TO "edited_http";'
+    }
+    def alter_confirmation(url, data):
+      original = fixture.read_bytes()
+      status, body = request(url, data)
+      check(status == 200 and 'id="msSqliteAlterPreview"' in body and 'id="msSqliteAlterConfirm"' in body and
+            'name="alter_confirm"' in body and fixture.read_bytes() == original,
+            'ALTER preview is read-only and requires confirmation: ' + data['operation'])
+      sql = 'ALTER TABLE main."alter_http" ' + expected_sql[data['operation']]
+      check(sql in html_module.unescape(body) and '<script>alert(2)</script>' not in body,
+            'ALTER preview displays exact SQL with escaped HTML: ' + data['operation'])
+      issued = re.search(r'name="preview_token" value="([a-f0-9]+)"', body).group(1)
+      return {'action':'sqlite_alter_execute','csrf':csrf,'preview_token':issued,'alter_confirm':'1'}
+
+    old = alter_confirmation(add_url, add)
+    status, html = request(data={'action':'login','csrf':csrf,'engine':'sqlite','sqlite_file':'sample.sqlite','password':'test-admin-password'})
+    csrf = token(html)
+    alter['csrf'] = add['csrf'] = csrf
+    status, html = request(add_url, dict(old, csrf=csrf))
+    check('alert-danger' in html and fixture.read_bytes() == before, 'Reauthentication clears pending schema previews')
+    confirm = alter_confirmation(add_url, add)
+    status, html = request(add_url, dict(confirm, csrf='bad'))
+    check(status == 403 and fixture.read_bytes() == before, 'ALTER execution requires CSRF')
+    for label, url, data in [
+        ('missing confirmation', add_url, dict(confirm, alter_confirm='')),
+        ('forged token', add_url, dict(confirm, preview_token='forged')),
+        ('different table', add_url.replace('alter_http','items'), confirm),
+        ('different operation', structure + '&edit=rename_table', confirm)]:
+      status, html = request(url, data)
+      check('alert-danger' in html and fixture.read_bytes() == before, 'ALTER execution rejects ' + label)
+    confirm = alter_confirmation(add_url, add)
+    with sqlite3.connect(fixture) as connection:
+      connection.execute('CREATE INDEX alter_http_label ON alter_http(label)')
+    before = fixture.read_bytes()
+    status, html = request(add_url, confirm)
+    check('alert-danger' in html and 'id="msSqliteAlterConfirm"' not in html and fixture.read_bytes() == before,
+          'An intervening index invalidates the ALTER preview')
+    confirm = alter_confirmation(add_url, add)
+    status, html = request(add_url, dict(confirm, sql='DROP TABLE items', new_name='tampered'))
+    check(status == 200 and 'SQLite table updated.' in html and len(rows()) == 3, 'ALTER uses only the reviewed statement')
+    before = fixture.read_bytes()
+    status, html = request(add_url, confirm)
+    check('alert-danger' in html and fixture.read_bytes() == before, 'Consumed ALTER confirmation cannot be replayed')
+    for edit, fields in [('rename_column', {'column':'label','new_name':'title'}), ('rename_table', {'new_name':'edited_http'})]:
+      url = structure + '&edit=' + edit
+      status, html = request(url, alter_confirmation(url, dict(alter, operation=edit, **fields)))
+      target = 'edited_http' if edit == 'rename_table' else 'alter_http'
+      check(status == 200 and 'SQLite table updated.' in html and 'Structure: ' + target in html, 'Confirmed edit opens the correct structure: ' + edit)
+    with sqlite3.connect(fixture) as connection:
+      check(connection.execute('SELECT id,title,note FROM edited_http').fetchall() == [(1,'original',literal)], 'ALTER preserves existing rows and applies the displayed literal')
+      connection.execute('DROP TABLE edited_http')
+
     status, html = request('?page=settings', {'action':'save_profile_settings','csrf':csrf,'selectRows':'50','sqlRows':'1000'})
     check(status == 200 and 'Settings saved for profile' in html, 'SQLite preserves the existing settings save action')
     status, html = request('?page=select&table=items&filter_col[]=qty&filter_op[]=%3D&filter_val[]=7&order_col[]=id&order_dir[]=DESC&limit=1&p=2')
