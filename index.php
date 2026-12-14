@@ -11,7 +11,7 @@
 declare(strict_types=1);
 
 const MS_APP_NAME = 'MySQL Studio';
-const MS_VERSION = '1.22.0';
+const MS_VERSION = '1.23.0';
 const MS_ROWS_PER_PAGE = 50;
 const MS_SQL_ROWS_DEFAULT = 1000;
 const MS_MAX_CELL_BYTES = 100000;
@@ -2816,6 +2816,39 @@ function ms_sqlite_create_expression(string $expression): string {
   return $expression;
 }
 
+function ms_sqlite_column_type(array &$c, bool $strict): void {
+  $c['type'] = strtoupper($c['type']);
+  if (!in_array($c['type'], ['INTEGER','REAL','TEXT','BLOB','NUMERIC','ANY'], true) || ($strict && $c['type'] === 'NUMERIC')) throw new RuntimeException('Choose a supported type for ' . $c['name'] . ($strict ? ' (NUMERIC is not supported in STRICT tables).' : '.'));
+}
+
+/** Shared by CREATE TABLE and the restricted ADD COLUMN form. */
+function ms_sqlite_column_modifiers(array &$c): string {
+  $definition = '';
+  if ($c['not_null']) $definition .= ' NOT NULL';
+  if (!empty($c['unique'])) $definition .= ' UNIQUE';
+  $c['collation'] = strtoupper($c['collation']);
+  if (!in_array($c['collation'], ['', 'BINARY','NOCASE','RTRIM'], true)) throw new RuntimeException('Unsupported collation.');
+  if ($c['collation'] !== '') $definition .= ' COLLATE ' . $c['collation'];
+  $kind = $c['default_kind'] === '' ? 'none' : $c['default_kind'];
+  $c['default_kind'] = $kind;
+  $value = $c['default_value'];
+  if ($kind === 'null') {
+    if ($c['not_null']) throw new RuntimeException('DEFAULT NULL conflicts with NOT NULL for ' . $c['name'] . '.');
+    $definition .= ' DEFAULT NULL';
+  } elseif ($kind === 'text') {
+    $definition .= " DEFAULT '" . str_replace("'", "''", $value) . "'";
+  } elseif ($kind === 'number') {
+    $value = trim($value);
+    if (!preg_match('/\A[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?\z/', $value)) throw new RuntimeException('Enter a valid numeric default for ' . $c['name'] . '.');
+    $definition .= ' DEFAULT ' . $value;
+  } elseif (in_array($kind, ['CURRENT_TIME','CURRENT_DATE','CURRENT_TIMESTAMP'], true)) {
+    $definition .= ' DEFAULT ' . $kind;
+  } elseif ($kind === 'expression') {
+    $definition .= ' DEFAULT (' . ms_sqlite_create_expression($value) . ')';
+  } elseif ($kind !== 'none') throw new RuntimeException('Unsupported default kind.');
+  return $definition;
+}
+
 /** Pure definition builder; it never creates or changes a database object. */
 function ms_sqlite_create_definition(array $input, string $sqliteVersion): array {
   $name = trim(ms_sqlite_create_value($input, 'name'));
@@ -2840,8 +2873,7 @@ function ms_sqlite_create_definition(array $input, string $sqliteVersion): array
     $key = strtolower($c['name']);
     if (isset($seen[$key])) throw new RuntimeException('Duplicate column name: ' . $c['name'] . '.');
     $seen[$key] = true;
-    $c['type'] = strtoupper($c['type']);
-    if (!in_array($c['type'], ['INTEGER','REAL','TEXT','BLOB','NUMERIC','ANY'], true) || ($strict && $c['type'] === 'NUMERIC')) throw new RuntimeException('Choose a supported type for ' . $c['name'] . ($strict ? ' (NUMERIC is not supported in STRICT tables).' : '.'));
+    ms_sqlite_column_type($c, $strict);
     foreach (['not_null','primary','unique','auto_increment'] as $flag) $c[$flag] = $c[$flag] === '1' ? '1' : '';
     if ($c['primary']) { $primary[] = $c['name']; $c['not_null'] = '1'; }
     if ($c['auto_increment']) $autoCount++;
@@ -2856,28 +2888,7 @@ function ms_sqlite_create_definition(array $input, string $sqliteVersion): array
       if (!$c['primary'] || $c['type'] !== 'INTEGER') throw new RuntimeException('AUTOINCREMENT requires one INTEGER primary key in a rowid table.');
       $definition .= ' PRIMARY KEY AUTOINCREMENT';
     }
-    if ($c['not_null']) $definition .= ' NOT NULL';
-    if ($c['unique']) $definition .= ' UNIQUE';
-    $c['collation'] = strtoupper($c['collation']);
-    if (!in_array($c['collation'], ['', 'BINARY','NOCASE','RTRIM'], true)) throw new RuntimeException('Unsupported collation.');
-    if ($c['collation'] !== '') $definition .= ' COLLATE ' . $c['collation'];
-    $kind = $c['default_kind'] === '' ? 'none' : $c['default_kind'];
-    $c['default_kind'] = $kind;
-    $value = $c['default_value'];
-    if ($kind === 'null') {
-      if ($c['not_null']) throw new RuntimeException('DEFAULT NULL conflicts with NOT NULL for ' . $c['name'] . '.');
-      $definition .= ' DEFAULT NULL';
-    } elseif ($kind === 'text') {
-      $definition .= " DEFAULT '" . str_replace("'", "''", $value) . "'";
-    } elseif ($kind === 'number') {
-      $value = trim($value);
-      if (!preg_match('/\A[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?\z/', $value)) throw new RuntimeException('Enter a valid numeric default for ' . $c['name'] . '.');
-      $definition .= ' DEFAULT ' . $value;
-    } elseif (in_array($kind, ['CURRENT_TIME','CURRENT_DATE','CURRENT_TIMESTAMP'], true)) {
-      $definition .= ' DEFAULT ' . $kind;
-    } elseif ($kind === 'expression') {
-      $definition .= ' DEFAULT (' . ms_sqlite_create_expression($value) . ')';
-    } elseif ($kind !== 'none') throw new RuntimeException('Unsupported default kind.');
+    $definition .= ms_sqlite_column_modifiers($c);
     if (trim($c['check']) !== '') $definition .= ' CHECK (' . ms_sqlite_create_expression($c['check']) . ')';
     $c['ref_table'] = trim($c['ref_table']); $c['ref_column'] = trim($c['ref_column']);
     foreach (['on_delete','on_update'] as $action) {
@@ -2944,14 +2955,17 @@ function ms_sqlite_create_validate(MSDatabase $db, array $input): array {
 }
 
 function ms_sqlite_create_preview(MSDatabase $db, array $input): array {
-  $definition = ms_sqlite_create_validate($db, $input);
-  $previews = $_SESSION['ms_sqlite_create_previews'] ?? [];
+  return ms_sqlite_store_preview($db, 'ms_sqlite_create_previews', ms_sqlite_create_validate($db, $input));
+}
+
+function ms_sqlite_store_preview(MSDatabase $db, string $key, array $definition): array {
+  $previews = $_SESSION[$key] ?? [];
   foreach ($previews as $token => $preview) if ((int)$preview['expires'] < time()) unset($previews[$token]);
   while (count($previews) >= 5) array_shift($previews);
   $token = bin2hex(random_bytes(24));
   $definition += ['token'=>$token, 'path'=>$db->path, 'expires'=>time() + 900];
   $previews[$token] = $definition;
-  $_SESSION['ms_sqlite_create_previews'] = $previews;
+  $_SESSION[$key] = $previews;
   return $definition;
 }
 
@@ -2972,7 +2986,273 @@ function ms_sqlite_create_execute(MSDatabase $db, string $token, bool $confirmed
   return $definition['spec']['name'];
 }
 
+function ms_sqlite_alter_requirement(string $operation, string $version): string {
+  // Use the modern rename behavior for triggers, views and foreign keys.
+  $minimum = ['rename_table'=>'3.26.0', 'rename_column'=>'3.25.0', 'add_column'=>'3.2.0'];
+  if (!isset($minimum[$operation])) return 'Unsupported schema change. Choose Add column, Rename column or Rename table.';
+  return version_compare($version, $minimum[$operation], '<') ? 'Requires SQLite ' . $minimum[$operation] . ' or later.' : '';
+}
+
+/** Fail closed on internal, virtual and module-owned shadow tables, even for direct POSTs. */
+function ms_sqlite_alter_target(MSDatabase $db, string $table): array {
+  if ($db->engine !== 'sqlite') throw new RuntimeException('This editor requires SQLite.');
+  ms_sqlite_create_identifier($table);
+  $meta = ms_table_meta($db, $table);
+  if (($meta['TABLE_TYPE'] ?? '') !== 'BASE TABLE' || stripos($table, 'sqlite_') === 0) {
+    throw new RuntimeException('Only ordinary SQLite tables can be edited. Views and internal tables are read-only here.');
+  }
+  if (version_compare($db->server_info, '3.37.0', '>=')) {
+    // Trusted metadata read. Do not expand the user SQL PRAGMA allowlist.
+    $row = $db->sqlite()->query('PRAGMA main.table_list(' . qs($db, $table) . ')')->fetch(PDO::FETCH_ASSOC);
+    if (($row['type'] ?? '') !== 'table' || $row['name'] !== $table) throw new RuntimeException('Virtual and shadow tables cannot be edited here.');
+    return ['strict'=>(bool)$row['strict'], 'without_rowid'=>(bool)$row['wr']];
+  }
+  // Older SQLite does not classify shadow tables. Reserve each virtual table's prefix.
+  foreach (db_all($db, "SELECT name, sql FROM main.sqlite_master WHERE type='table' AND sql LIKE '%VIRTUAL%'") as $row) {
+    if ((ms_sqlite_tokens($row['sql'])[1]['word'] ?? '') !== 'VIRTUAL') continue;
+    if (strcasecmp($table, $row['name']) === 0 || stripos($table, $row['name'] . '_') === 0) {
+      throw new RuntimeException('Virtual and possible shadow tables cannot be edited here.');
+    }
+  }
+  return ['strict'=>false, 'without_rowid'=>ms_sqlite_without_rowid($meta['CREATE_SQL'])];
+}
+
+/** The cookie detects even an identical drop/recreate. Also bind to the file and actual schema text. */
+function ms_sqlite_alter_fingerprint(MSDatabase $db): string {
+  clearstatcache(true, $db->path);
+  $file = stat($db->path);
+  if (!$file) throw new RuntimeException('Cannot verify the SQLite file.');
+  $cookie = $db->sqlite()->query('PRAGMA main.schema_version')->fetchColumn();
+  if ($cookie === false) throw new RuntimeException('Cannot verify the SQLite schema version.');
+  $hash = hash_init('sha256');
+  hash_update($hash, serialize([$file['dev'], $file['ino'], $db->server_info, $cookie]));
+  $objects = $db->sqlite()->query('SELECT type, name, tbl_name, rootpage, sql FROM main.sqlite_master ORDER BY rowid');
+  while ($row = $objects->fetch(PDO::FETCH_NUM)) hash_update($hash, serialize($row));
+  return hash_final($hash);
+}
+
+/** Match whole names, including doubled quotes. SQL text matches can include aliases. */
+function ms_sqlite_alter_mentions(string $sql, string $name): bool {
+  foreach (['"', "'", '`'] as $quote) {
+    if (stripos($sql, $quote . str_replace($quote, $quote . $quote, $name) . $quote) !== false) return true;
+  }
+  $word = '[a-z0-9_$\x80-\xff]';
+  return preg_match('/(?<!' . $word . ')' . preg_quote($name, '/') . '(?!' . $word . ')/i', $sql) === 1;
+}
+
+/** SQLite exposes foreign keys and ownership directly. View/trigger SQL matches are advisory. */
+function ms_sqlite_alter_dependencies(MSDatabase $db, string $table, string $operation): array {
+  $labels = $checks = $candidates = [];
+  $objects = db_all($db, "SELECT type, name, tbl_name, sql FROM main.sqlite_master
+    WHERE type IN ('view','trigger') OR (type='index' AND tbl_name=? COLLATE NOCASE)
+       OR (type='table' AND (sql LIKE '%REFERENCES%' OR sql LIKE '%VIRTUAL%')) ORDER BY type, name", [$table]);
+  foreach ($objects as $obj) {
+    $name = $obj['name'];
+    $sql = (string)$obj['sql'];
+    if ($obj['type'] === 'index') {
+      $labels[] = 'Index · ' . $name;
+    } elseif ($obj['type'] === 'table') {
+      $tokens = ms_sqlite_tokens($sql);
+      if (($tokens[1]['word'] ?? '') === 'VIRTUAL') {
+        // External-content FTS tables can name a source table in their module arguments.
+        $start = array_search('(', array_column($tokens, 'text'), true);
+        if ($start !== false && ms_sqlite_alter_mentions(substr($sql, $tokens[$start]['end']), $table)) {
+          if ($operation !== 'add_column') throw new RuntimeException('Check virtual table ' . $name . ' before renaming. SQLite cannot safely rewrite module arguments.');
+          $labels[] = 'Possible virtual table reference · ' . $name;
+        }
+        continue;
+      }
+      foreach (db_all($db, 'PRAGMA main.foreign_key_list(' . qs($db, $name) . ')') as $fk) {
+        if (strcasecmp($name, $table) === 0 || strcasecmp($fk['table'], $table) === 0) {
+          $labels[] = 'Foreign key · ' . $name . '.' . $fk['from'] . ' → ' . $fk['table'] . '.' . ($fk['to'] ?? '(primary key)');
+        }
+      }
+    } else $candidates[] = $obj;
+  }
+  // Follow views of views, removing each match so cycles terminate.
+  $pending = [$table];
+  while ($pending) {
+    $source = array_pop($pending);
+    foreach ($candidates as $i=>$obj) {
+      if (strcasecmp($obj['tbl_name'], $source) !== 0 && !ms_sqlite_alter_mentions($obj['sql'], $source)) continue;
+      unset($candidates[$i]);
+      $labels[] = ucfirst($obj['type']) . ' · ' . $obj['name'];
+      if ($obj['type'] === 'view') $pending[] = $obj['name'];
+      $checks[] = $obj;
+    }
+  }
+  return [$labels, $checks];
+}
+
+/** ADD COLUMN can leave views ambiguous or break inserts in trigger bodies.
+ * Compile the affected statements before commit, without reading rows or firing triggers. */
+function ms_sqlite_alter_check_dependencies(MSDatabase $db, array $checks, string $table, string $result): void {
+  foreach ($checks as $obj) {
+    try {
+      $host = strcasecmp($obj['tbl_name'], $table) === 0 ? $result : $obj['tbl_name'];
+      $target = 'main.' . ms_sqlite_create_identifier($host);
+      $probe = 'SELECT * FROM ' . $target;
+      if ($obj['type'] === 'trigger') {
+        $events = array_intersect(array_column(ms_sqlite_tokens($obj['sql']), 'word'), ['INSERT','DELETE','UPDATE']);
+        $event = reset($events);
+        if ($event === 'INSERT') $probe = 'INSERT INTO ' . $target . ' DEFAULT VALUES';
+        elseif ($event === 'DELETE') $probe = 'DELETE FROM ' . $target;
+        elseif ($event === 'UPDATE') {
+          // Include every writable column to cover UPDATE OF triggers.
+          $assignments = [];
+          foreach (table_columns($db, $host) as $col) {
+            if ($col['EXTRA'] !== 'GENERATED') $assignments[] = ms_sqlite_create_identifier($col['COLUMN_NAME']) . '=NULL';
+          }
+          $probe = 'UPDATE ' . $target . ' SET ' . implode(', ', $assignments);
+        } else throw new RuntimeException('Unknown trigger event.');
+      }
+      $db->sqlite()->prepare('EXPLAIN ' . $probe);
+    } catch (Throwable $e) {
+      throw new RuntimeException('Cannot validate ' . $obj['type'] . ' ' . $obj['name'] . '. ' . $e->getMessage(), 0, $e);
+    }
+  }
+}
+
+/** One appended column. Reject unsupported fields instead of dropping requested constraints. */
+function ms_sqlite_alter_column(MSDatabase $db, array $input, bool $strict): array {
+  $columns = $input['columns'] ?? null;
+  if (!is_array($columns) || count($columns) !== 1 || !is_array($columns[0] ?? null)) throw new RuntimeException('Define exactly one column to add.');
+  $column = $columns[0];
+  $fields = ['name','type','not_null','default_kind','default_value','collation'];
+  if (array_diff(array_keys($column), $fields)) throw new RuntimeException('Unsupported ADD COLUMN option. Keys, CHECK, generated columns and references are unavailable in this editor.');
+  $c = [];
+  foreach ($fields as $key) $c[$key] = ms_sqlite_create_value($column, $key);
+  $c['name'] = trim($c['name']);
+  $quoted = ms_sqlite_create_identifier($c['name']);
+  ms_sqlite_column_type($c, $strict);
+  if (!in_array($c['not_null'], ['','1'], true)) throw new RuntimeException('Invalid NOT NULL setting.');
+  $kind = $c['default_kind'] === '' ? 'none' : $c['default_kind'];
+  if (!in_array($kind, ['none','null','number','text'], true)) throw new RuntimeException('ADD COLUMN only accepts literal defaults.');
+  if ($c['not_null'] && !in_array($kind, ['number','text'], true)) throw new RuntimeException('NOT NULL requires a text or numeric default for existing rows.');
+  if ($kind === 'text' && !array_key_exists('default_value', $column)) throw new RuntimeException('Missing text default.');
+  if (!in_array($kind, ['number','text'], true)) $c['default_value'] = '';
+  // Validate numeric syntax before asking SQLite how it stores the literal.
+  $sql = $quoted . ' ' . $c['type'] . ms_sqlite_column_modifiers($c);
+  if ($kind === 'number' && !is_finite((float)$c['default_value'])) throw new RuntimeException('The numeric default is out of range.');
+  if ($strict && in_array($kind, ['number','text'], true)) {
+    $allowed = $kind === 'text' ? ['TEXT','ANY'] : ['REAL','INTEGER','ANY'];
+    if (!in_array($c['type'], $allowed, true)) throw new RuntimeException('Choose a literal default matching the STRICT column type.');
+    if ($c['type'] === 'INTEGER' && db_one($db, 'SELECT typeof(' . trim($c['default_value']) . ') AS storage')['storage'] !== 'integer') {
+      throw new RuntimeException('Use a signed 64-bit integer literal for this STRICT column.');
+    }
+  }
+  return [$c, $sql];
+}
+
+function ms_sqlite_alter_validate(MSDatabase $db, string $table, array $input): array {
+  $target = ms_sqlite_alter_target($db, $table);
+  $operation = ms_sqlite_create_value($input, 'operation');
+  $reason = ms_sqlite_alter_requirement($operation, $db->server_info);
+  if ($reason !== '') throw new RuntimeException($reason);
+  if ($operation !== 'add_column' && $db->sqlite()->query('PRAGMA legacy_alter_table')->fetchColumn()) {
+    throw new RuntimeException('Renames require legacy_alter_table to be off so SQLite can update dependencies.');
+  }
+  $fields = ['rename_table'=>['new_name'], 'rename_column'=>['column','new_name'], 'add_column'=>['columns']];
+  if (array_diff(array_keys($input), ['operation','action','csrf','definition_complete'], $fields[$operation])) {
+    throw new RuntimeException('Unsupported schema options. Preview one change at a time.');
+  }
+  $spec = ['operation'=>$operation];
+  $sql = 'ALTER TABLE main.' . ms_sqlite_create_identifier($table);
+  if ($operation === 'rename_table') {
+    $spec['new_name'] = $name = trim(ms_sqlite_create_value($input, 'new_name'));
+    $sql .= ' RENAME TO ' . ms_sqlite_create_identifier($name);
+    if (stripos($name, 'sqlite_') === 0) throw new RuntimeException('Table names beginning with sqlite_ are reserved.');
+    if (db_one($db, "SELECT 1 FROM main.sqlite_master WHERE type IN ('table','index','view') AND name=? COLLATE NOCASE", [$name])) {
+      throw new RuntimeException('That name is already in use. Choose a different table name.');
+    }
+  } else {
+    $columns = array_column(table_columns($db, $table), null, 'COLUMN_NAME');
+    if ($operation === 'rename_column') {
+      $spec['column'] = $source = ms_sqlite_create_value($input, 'column');
+      if (!isset($columns[$source]) || $columns[$source]['EXTRA'] === 'GENERATED') throw new RuntimeException('Choose an existing, non-generated column.');
+      $spec['new_name'] = $name = trim(ms_sqlite_create_value($input, 'new_name'));
+      $sql .= ' RENAME COLUMN ' . ms_sqlite_create_identifier($source) . ' TO ' . ms_sqlite_create_identifier($name);
+    } else {
+      [$column, $definition] = ms_sqlite_alter_column($db, $input, $target['strict']);
+      $spec['columns'] = [$column];
+      $name = $column['name'];
+      $sql .= ' ADD COLUMN ' . $definition;
+    }
+    foreach ($columns as $existing) {
+      if (strcasecmp($existing['COLUMN_NAME'], $name) === 0) throw new RuntimeException('That column name is already in use.');
+    }
+    if (!$target['without_rowid'] && in_array(strtolower($name), ['rowid','_rowid_','oid'], true)) {
+      throw new RuntimeException('Choose a name that does not hide an implicit SQLite row identifier.');
+    }
+  }
+  $sql .= ';';
+  if (!preg_match('//u', $sql)) throw new RuntimeException('Names and defaults must be valid UTF-8 to preview the exact SQL.');
+  $db->run('EXPLAIN ' . $sql);
+  return ['table'=>$table, 'spec'=>$spec, 'sql'=>$sql];
+}
+
+function ms_sqlite_alter_preview(MSDatabase $db, string $table, array $input): array {
+  if ($db->engine !== 'sqlite') throw new RuntimeException('This editor requires SQLite.');
+  // All metadata and the preview come from one read snapshot. No speculative DDL.
+  $db->run('BEGIN');
+  try {
+    $definition = ms_sqlite_alter_validate($db, $table, $input);
+    [$dependencies] = ms_sqlite_alter_dependencies($db, $table, $definition['spec']['operation']);
+    $definition['schema'] = ms_sqlite_alter_fingerprint($db);
+  } finally { $db->run('ROLLBACK'); }
+  return ms_sqlite_store_preview($db, 'ms_sqlite_alter_previews', $definition) + ['dependencies'=>$dependencies];
+}
+
+function ms_sqlite_alter_pending(MSDatabase $db, string $token): array {
+  $preview = $_SESSION['ms_sqlite_alter_previews'][$token] ?? null;
+  if ($db->engine !== 'sqlite' || !is_array($preview) || $preview['path'] !== $db->path || $preview['expires'] <= time()) {
+    throw new RuntimeException('This schema preview is missing, expired or belongs to another database. Generate a new SQL preview.');
+  }
+  return $preview;
+}
+
+function ms_sqlite_alter_execute(MSDatabase $db, string $token, bool $confirmed): string {
+  $preview = ms_sqlite_alter_pending($db, $token);
+  if (!$confirmed) throw new RuntimeException('Confirm the SQL preview before changing the table.');
+  unset($_SESSION['ms_sqlite_alter_previews'][$token]);
+  // Lock before checking freshness. Pair raw BEGIN IMMEDIATE with raw COMMIT/ROLLBACK
+  // since older PDO_SQLite cannot reliably track transactions started through SQL.
+  $db->run('BEGIN IMMEDIATE');
+  try {
+    if (!hash_equals($preview['schema'], ms_sqlite_alter_fingerprint($db))) {
+      throw new RuntimeException('The SQLite schema or file changed. Review the current structure and generate a new SQL preview.');
+    }
+    $definition = ms_sqlite_alter_validate($db, $preview['table'], $preview['spec']);
+    if (!hash_equals($preview['sql'], $definition['sql'])) throw new RuntimeException('The SQL changed. Generate a new preview.');
+    $operation = $definition['spec']['operation'];
+    $result = $operation === 'rename_table' ? $definition['spec']['new_name'] : $definition['table'];
+    [, $checks] = ms_sqlite_alter_dependencies($db, $definition['table'], $operation);
+    $db->run($definition['sql']);
+    ms_sqlite_alter_check_dependencies($db, $checks, $definition['table'], $result);
+    $db->run('COMMIT');
+  } catch (Throwable $e) {
+    $db->run('ROLLBACK');
+    throw $e;
+  }
+  return $result;
+}
+
 function ms_sqlite_dispatch_action(MSDatabase $db, string $action): void {
+  if ($action === 'sqlite_alter_preview' || $action === 'sqlite_alter_execute') {
+    $table = g('table');
+    $operation = g('edit');
+    if (g('page') !== 'structure' || $table === '' || $operation === '') throw new RuntimeException('Open the editor from Structure.');
+    if ($action === 'sqlite_alter_preview') {
+      if (p('definition_complete') !== '1' || p('operation') !== $operation) throw new RuntimeException('The schema change is incomplete. Check the form and preview again.');
+      $GLOBALS['msSqliteAlterPreview'] = ms_sqlite_alter_preview($db, $table, $_POST);
+      return;
+    }
+    $preview = ms_sqlite_alter_pending($db, p('preview_token'));
+    if ($preview['table'] !== $table || $preview['spec']['operation'] !== $operation) throw new RuntimeException('This preview belongs to a different table or operation.');
+    $GLOBALS['msSqliteAlterInput'] = $preview['spec'];
+    $name = ms_sqlite_alter_execute($db, p('preview_token'), p('alter_confirm') === '1');
+    go(['page'=>'structure', 'table'=>$name, 'edit'=>null], 'SQLite table updated.');
+  }
   if ($action === 'sqlite_create_preview') {
     if (p('definition_complete') !== '1') throw new RuntimeException('The table definition was truncated. Reload and use fewer columns.');
     $GLOBALS['msSqliteCreatePreview'] = ms_sqlite_create_preview($db, $_POST);
@@ -3033,14 +3313,159 @@ function ms_sqlite_dispatch_action(MSDatabase $db, string $action): void {
 function ms_sqlite_page_database(MSDatabase $db): void {
   $tables = ms_table_list($db);
   title_bar('SQLite: ' . basename($db->path), count($tables) . ' object(s) · SQLite ' . $db->server_info, '<div class="d-flex flex-wrap gap-2"><a class="btn btn-secondary" href="?page=sql">SQL command</a><a class="btn btn-primary" href="?page=create_table"><i class="fa-solid fa-plus me-1"></i>Create table</a></div>');
-  ?><div class="alert alert-info">Use Create table for a guided definition and SQL preview. Changes to existing structures, indexes, views and triggers remain available through SQL.</div><div class="card"><div class="table-responsive"><table class="table table-hover mb-0"><thead><tr><th>Name</th><th>Type</th><th></th></tr></thead><tbody><?php foreach ($tables as $table) { ?><tr><td><a href="?page=select&amp;table=<?= urlencode($table['TABLE_NAME']) ?>"><?= h($table['TABLE_NAME']) ?></a></td><td><?= h($table['TABLE_TYPE']) ?></td><td class="text-end"><a class="btn btn-secondary btn-sm" href="?page=structure&amp;table=<?= urlencode($table['TABLE_NAME']) ?>">Structure</a></td></tr><?php } ?></tbody></table></div></div><?php
+  ?><div class="alert alert-info">Choose Structure to add a column or rename a table or column. You can review the SQL before applying each change.</div><div class="card"><div class="table-responsive"><table class="table table-hover mb-0"><thead><tr><th>Name</th><th>Type</th><th></th></tr></thead><tbody><?php foreach ($tables as $table) { ?><tr><td><a href="?page=select&amp;table=<?= urlencode($table['TABLE_NAME']) ?>"><?= h($table['TABLE_NAME']) ?></a></td><td><?= h($table['TABLE_TYPE']) ?></td><td class="text-end"><a class="btn btn-secondary btn-sm" href="?page=structure&amp;table=<?= urlencode($table['TABLE_NAME']) ?>">Structure</a></td></tr><?php } ?></tbody></table></div></div><?php
+}
+
+function ms_sqlite_alter_editor(MSDatabase $db, string $table, array $columns): void {
+  try { $target = ms_sqlite_alter_target($db, $table); }
+  catch (RuntimeException $e) {
+    echo '<p class="text-body-secondary">' . h($e->getMessage()) . '</p>';
+    return;
+  }
+  $base = '?page=structure&table=' . urlencode($table);
+  $edit = g('edit');
+  $version = $db->server_info;
+  $actions = ['add_column'=>'Add column','rename_column'=>'Rename column','rename_table'=>'Rename table'];
+  $preview = $GLOBALS['msSqliteAlterPreview'] ?? null;
+  $spec = $preview['spec'] ?? $GLOBALS['msSqliteAlterInput'] ?? (p('action') === 'sqlite_alter_preview' ? $_POST : []);
+  $reason = ms_sqlite_alter_requirement($edit, $version);
+  $legacy = version_compare($version, '3.25.0', '>=') && $db->sqlite()->query('PRAGMA legacy_alter_table')->fetchColumn();
+  ?><style>
+    #msSqliteAlter{scroll-margin-top:4rem}
+    #msSqliteAlter .btn{min-height:44px;display:inline-flex;align-items:center;justify-content:center}
+    #msSqliteAlter :is(.form-control,.form-select){min-height:44px}
+    #msSqliteAlterPreview{scroll-margin-top:4rem}
+    #msSqliteAlterPreview pre{white-space:pre-wrap;overflow-wrap:anywhere}
+    #msSqliteAlter summary{cursor:pointer}
+    #msSqliteAlter .form-check-input{width:1.2em;height:1.2em}
+    #msSqliteAlterPreview button{max-width:100%}
+    @media(max-width:575px){
+      #msSqliteAlter .btn{flex:1 0 auto}
+      #msSqliteAlter nav{display:grid!important;grid-template-columns:1fr 1fr}
+      #msSqliteAlter nav>:first-child{grid-column:1/-1}
+      #msSqliteAlterForm>.d-flex{padding-right:3rem}
+    }
+  </style>
+  <section class="mb-3" id="msSqliteAlter" aria-label="Edit structure">
+    <nav class="d-flex flex-wrap gap-2" aria-label="SQLite schema changes">
+      <?php foreach ($actions as $key=>$label) {
+        $unavailable = ms_sqlite_alter_requirement($key, $version);
+        if ($legacy && $key !== 'add_column') $unavailable = 'Requires legacy_alter_table to be off.';
+        if ($key === $edit) $reason = $unavailable;
+        if ($unavailable !== '') { ?>
+          <button type="button" class="btn btn-outline-secondary flex-column" disabled><?= h($label) ?><small><?= h($unavailable) ?></small></button>
+        <?php } else { ?>
+          <a class="btn <?= $edit === $key ? 'btn-primary' : 'btn-outline-primary' ?>" href="<?= h($base . '&edit=' . $key . '#msSqliteAlter') ?>"<?= $edit === $key ? ' aria-current="page"' : '' ?>><?= h($label) ?></a>
+        <?php }
+      } ?>
+    </nav>
+    <details class="small text-body-secondary my-2"><summary class="py-2">SQLite <?= h($version) ?><?= $target['strict'] ? ' · STRICT' : '' ?><?= $target['without_rowid'] ? ' · WITHOUT ROWID' : '' ?> · Editor limits</summary>
+      <p>Each change uses one native ALTER TABLE statement. This editor never rebuilds a table. Dropping or reordering columns, changing types or constraints, editing generated columns and adding indexes require manual SQL.</p>
+      <p>New columns support literal defaults, NOT NULL and collation. Keys, CHECK, references, expressions and automatic timestamps are unavailable here.</p>
+    </details>
+    <?php if ($edit !== '' && $reason !== '') echo '<div class="alert alert-warning">' . h($reason) . '</div>';
+    if ($reason === '') {
+      $url = $base . '&edit=' . $edit; ?>
+      <form method="post" action="<?= h($url) ?>" id="msSqliteAlterForm">
+        <input type="hidden" name="action" value="sqlite_alter_preview"><?= csrf_field() ?>
+        <input type="hidden" name="operation" value="<?= h($edit) ?>">
+        <?php if ($edit === 'add_column') {
+          $row = $spec['columns'][0] ?? [];
+          ms_sqlite_create_column_fields(is_array($row) ? $row : [], '0', [], true, $target['strict']);
+        } else { ?>
+          <section class="card mb-3">
+            <div class="card-header"><h2 class="h5 mb-0 text-break"><?= h($actions[$edit]) ?><?= $edit === 'rename_column' ? ' in ' . h($table) : '' ?></h2></div>
+            <div class="card-body"><div class="row g-3">
+              <div class="col-sm-6">
+                <?php if ($edit === 'rename_column') { ?>
+                  <label class="form-label" for="msAlterSource">Current column</label>
+                  <select class="form-select" id="msAlterSource" name="column" required>
+                    <option value="">Choose a column</option>
+                    <?php foreach ($columns as $column) {
+                      $name = $column['COLUMN_NAME'];
+                      $generated = $column['EXTRA'] === 'GENERATED'; ?>
+                      <option value="<?= h($name) ?>"<?= ($spec['column'] ?? '') === $name ? ' selected' : '' ?><?= $generated ? ' disabled' : '' ?>><?= h($name) ?> · <?= h($column['COLUMN_TYPE']) ?><?= $generated ? ' (generated)' : '' ?></option>
+                    <?php } ?>
+                  </select>
+                <?php } else { ?>
+                  <label class="form-label" for="msAlterSource">Current table</label>
+                  <input class="form-control" id="msAlterSource" value="<?= h($table) ?>" readonly>
+                <?php } ?>
+              </div>
+              <div class="col-sm-6">
+                <label class="form-label" for="msAlterName">New <?= $edit === 'rename_table' ? 'table' : 'column' ?> name</label>
+                <input class="form-control" id="msAlterName" name="new_name" value="<?= h(is_string($spec['new_name'] ?? null) ? $spec['new_name'] : '') ?>" maxlength="255" required>
+              </div>
+            </div></div>
+          </section>
+        <?php } ?>
+        <div class="d-flex flex-wrap gap-2 mb-2">
+          <button class="btn btn-primary" type="submit"><i class="fa-solid fa-code me-2"></i>Preview SQL</button>
+          <a class="btn btn-secondary" href="<?= h($base) ?>">Cancel</a>
+        </div>
+        <input type="hidden" name="definition_complete" value="1">
+        <div class="small text-body-secondary" id="msAlterStatus" role="status"></div>
+      </form>
+      <?php if ($preview !== null) { ?>
+        <section id="msSqliteAlterPreview" class="card border-primary mt-3 text-break">
+          <div class="card-header"><h2 class="h5 mb-0">Review and confirm</h2></div>
+          <div class="card-body">
+            <p>Table <strong><?= h($table) ?></strong> in <strong><?= h(basename($db->path)) ?></strong> has not been changed.</p>
+            <pre class="code bg-body-tertiary p-3 rounded" tabindex="0"><?= h($preview['sql']) ?></pre>
+            <h3 class="h6">Dependencies to review</h3>
+            <?php if ($preview['dependencies']) { ?>
+              <ul class="mb-2"><?php foreach ($preview['dependencies'] as $item) { ?><li><?= h($item) ?></li><?php } ?></ul>
+            <?php } else { ?><p class="mb-2">No direct dependencies detected.</p><?php } ?>
+            <p class="small text-body-secondary">View and trigger matches are approximate. Review SELECT *, joins and positional inserts. Check saved queries and application code separately.</p>
+            <form method="post" action="<?= h($url) ?>" id="msSqliteAlterConfirm">
+              <input type="hidden" name="action" value="sqlite_alter_execute"><?= csrf_field() ?>
+              <input type="hidden" name="preview_token" value="<?= h($preview['token']) ?>">
+              <label class="d-flex align-items-start gap-2 py-3 border-top"><input class="form-check-input flex-shrink-0" type="checkbox" name="alter_confirm" value="1" required autocomplete="off">
+                <span>I confirm execution of this ALTER TABLE statement in <strong><?= h(basename($db->path)) ?></strong>.</span>
+              </label>
+              <button class="btn btn-primary" type="submit">Confirm and apply change</button>
+            </form>
+            <p class="small text-body-secondary mt-3 mb-0">This preview expires after 15 minutes or a schema change.</p>
+          </div>
+        </section>
+      <?php } ?>
+      <script>
+      (() => {
+        const form = document.getElementById('msSqliteAlterForm');
+        const preview = document.getElementById('msSqliteAlterPreview');
+        const kind = form.querySelector('[data-field="default_kind"]');
+        function update() {
+          if (!kind) return;
+          const value = form.querySelector('[data-field="default_value"]');
+          value.disabled = !['text', 'number'].includes(kind.value);
+          value.required = kind.value === 'number';
+          kind.setCustomValidity(value.disabled && form.querySelector('[data-field="not_null"]').checked
+            ? 'Choose a text or numeric default for NOT NULL.' : '');
+        }
+        function invalidate() {
+          update();
+          if (!preview || preview.hidden) return;
+          preview.hidden = true;
+          preview.querySelectorAll('input,button').forEach(el => { el.disabled = true; });
+          document.getElementById('msAlterStatus').textContent = 'Definition changed. Preview the SQL again before confirming.';
+        }
+        form.addEventListener('input', invalidate);
+        form.addEventListener('change', invalidate);
+        update();
+        if (preview) preview.scrollIntoView({block:'start',behavior:'instant'});
+      })();
+      </script>
+    <?php } ?>
+  </section><?php
 }
 
 function ms_sqlite_page_structure(MSDatabase $db): void {
   $table = g('table'); $meta = ms_table_meta($db, $table);
   if ($meta === null) throw new RuntimeException('Table or view not found.');
   title_bar('Structure: ' . $table, $meta['TABLE_TYPE'], '<a class="btn btn-secondary" href="?page=select&amp;table=' . urlencode($table) . '">Browse</a> <a class="btn btn-primary" href="?page=sql">SQL command</a>');
-  ?><div class="card mb-3"><div class="table-responsive"><table class="table mb-0"><thead><tr><th>Column</th><th>Declared type</th><th>Affinity</th><th>Nullable</th><th>PK position</th><th>Default SQL</th><th>Extra</th></tr></thead><tbody><?php foreach (table_columns($db, $table) as $column) { ?><tr><td><?= h($column['COLUMN_NAME']) ?></td><td><?= h($column['COLUMN_TYPE']) ?></td><td><?= h($column['SQLITE_AFFINITY']) ?></td><td><?= h($column['IS_NULLABLE']) ?></td><td><?= h($column['SQLITE_PK_POSITION']) ?></td><td class="code"><?= h($column['COLUMN_DEFAULT']) ?></td><td><?= h($column['EXTRA']) ?></td></tr><?php } ?></tbody></table></div></div><div class="card mb-3"><div class="card-header">CREATE statement</div><pre class="card-body code mb-0"><?= h($meta['CREATE_SQL']) ?></pre></div><?php
+  $columns = table_columns($db, $table);
+  ms_sqlite_alter_editor($db, $table, $columns);
+  ?><div class="card mb-3"><div class="table-responsive"><table class="table mb-0"><thead><tr><th>Column</th><th>Declared type</th><th>Affinity</th><th>Nullable</th><th>PK position</th><th>Default SQL</th><th>Extra</th></tr></thead><tbody><?php foreach ($columns as $column) { ?><tr><td><?= h($column['COLUMN_NAME']) ?></td><td><?= h($column['COLUMN_TYPE']) ?></td><td><?= h($column['SQLITE_AFFINITY']) ?></td><td><?= h($column['IS_NULLABLE']) ?></td><td><?= h($column['SQLITE_PK_POSITION']) ?></td><td class="code"><?= h($column['COLUMN_DEFAULT']) ?></td><td><?= h($column['EXTRA']) ?></td></tr><?php } ?></tbody></table></div></div><div class="card mb-3"><div class="card-header">CREATE statement</div><pre class="card-body code mb-0"><?= h($meta['CREATE_SQL']) ?></pre></div><?php
   foreach (['Indexes'=>'index_list','Foreign keys'=>'foreign_key_list'] as $label=>$pragma) {
     $rows = db_all($db, 'PRAGMA ' . $pragma . '(' . qs($db, $table) . ')');
     ?><div class="card mb-3"><div class="card-header"><?= h($label) ?></div><div class="card-body"><?php if (!$rows) echo '<span class="text-body-secondary">None</span>'; else { ?><div class="table-responsive"><table class="table table-sm mb-0"><thead><tr><?php foreach (array_keys($rows[0]) as $name) { ?><th><?= h($name) ?></th><?php } ?></tr></thead><tbody><?php foreach ($rows as $row) { ?><tr><?php foreach ($row as $value) { ?><td><?= h($value) ?></td><?php } ?></tr><?php } ?></tbody></table></div><?php } ?></div></div><?php
@@ -3599,7 +4024,7 @@ function ms_sqlite_page_supported(string $page): bool {
 }
 
 function ms_sqlite_action_supported(string $action): bool {
-  if (in_array($action, ['run_diagnostics','import_preview','import_execute','sqlite_restore','sqlite_create_preview','sqlite_create_execute'], true)) return true;
+  if (in_array($action, ['run_diagnostics','import_preview','import_execute','sqlite_restore','sqlite_create_preview','sqlite_create_execute','sqlite_alter_preview','sqlite_alter_execute'], true)) return true;
   return in_array($action, ['select_db','save_row','delete_row','delete_rows','bulk_update','run_sql','switch_profile','create_profile','rename_profile','delete_profile','reset_profile','save_settings','save_profile_settings','kick_session','kick_presence_session','save_view_preset','open_problem_queue','query_history_toggle','query_history_delete','query_history_clear','run_global_search','save_global_search','delete_global_search','open_generated_sql','column_view_hide','column_view_show','column_view_show_all','column_view_hide_primary','column_view_image_remove','column_view_soft_fk_remove','column_view_save','column_view_clear','column_view_label','column_view_presentation'], true) || strpos($action, 'column_view_') === 0;
 }
 
@@ -6458,6 +6883,7 @@ try {
     $previousEngine = ms_engine();
     $returnQuery = ms_decode_navigation(p('return_to'));
     session_regenerate_id(true);
+    unset($_SESSION['ms_sqlite_alter_previews'], $_SESSION['ms_sqlite_create_previews']);
     $_SESSION['ms_login'] = $login;
     if ($engine === 'sqlite') $_SESSION['ms_db'] = 'main';
     elseif ($previousEngine !== 'mysql') unset($_SESSION['ms_db']);
@@ -9698,29 +10124,50 @@ function page_database(MSDatabase $db): void {
   <div class="card danger-zone"><div class="card-body"><h2 class="h5 text-danger">Drop database</h2><p>This permanently removes every object and row in <strong><?= h(selected_db()) ?></strong>.</p><form method="post" class="row g-2 align-items-end"><input type="hidden" name="action" value="drop_database"><?= csrf_field() ?><div class="col-md-6"><label class="form-label">Type the database name to confirm</label><input class="form-control" name="confirm_name" required></div><div class="col-auto"><button class="btn btn-danger" data-confirm="Permanently drop this database?">Drop database</button></div></form></div></div><?php
 }
 
-function ms_sqlite_create_column_fields(array $row, string $index, array $targets): void {
+function ms_sqlite_create_column_fields(array $row, string $index, array $targets, bool $adding = false, bool $strict = false): void {
   $value = static function (string $key, string $fallback = '') use ($row): string { return isset($row[$key]) && is_scalar($row[$key]) ? (string)$row[$key] : $fallback; };
+  $types = ['INTEGER','TEXT','REAL','BLOB','NUMERIC','ANY'];
+  $defaults = ['none'=>'No default','null'=>'NULL','text'=>'Text (including empty)','number'=>'Number','CURRENT_TIMESTAMP'=>'Current timestamp (UTC)','CURRENT_DATE'=>'Current date (UTC)','CURRENT_TIME'=>'Current time (UTC)','expression'=>'SQL expression'];
+  $flags = ['primary'=>'Primary key','not_null'=>'NOT NULL','unique'=>'UNIQUE','auto_increment'=>'AUTOINCREMENT'];
+  if ($adding) {
+    if ($strict) $types = array_diff($types, ['NUMERIC']);
+    $defaults = array_intersect_key($defaults, array_flip(['none','null','text','number']));
+    $flags = ['not_null'=>'NOT NULL'];
+  }
   $id = 'ms-sqlite-col-' . $index . '-';
   $name = 'columns[' . $index . ']';
   ?><section class="card mb-3" data-sqlite-column>
+    <?php if ($adding) { ?>
+    <div class="card-header"><h2 class="h5 mb-0 text-break">Add column to <?= h(g('table')) ?></h2></div>
+    <?php } else { ?>
     <div class="card-header d-flex flex-wrap align-items-center justify-content-between gap-2"><strong data-column-title>Column</strong><div class="d-flex gap-1">
       <button class="btn btn-outline-secondary" type="button" data-column-up aria-label="Move column up" title="Move up"><i class="fa-solid fa-arrow-up"></i></button>
       <button class="btn btn-outline-secondary" type="button" data-column-down aria-label="Move column down" title="Move down"><i class="fa-solid fa-arrow-down"></i></button>
       <button class="btn btn-outline-danger" type="button" data-column-remove aria-label="Remove column" title="Remove column"><i class="fa-solid fa-trash"></i></button>
-    </div></div><div class="card-body"><div class="row g-3">
+    </div></div>
+    <?php } ?>
+    <div class="card-body"><div class="row g-3">
       <div class="col-sm-6 col-lg-4"><label class="form-label" for="<?= h($id) ?>name">Column name</label><input class="form-control" id="<?= h($id) ?>name" name="<?= h($name) ?>[name]" value="<?= h($value('name')) ?>" data-field="name" maxlength="255" required></div>
-      <div class="col-sm-6 col-lg-2"><label class="form-label" for="<?= h($id) ?>type">Type</label><select class="form-select" id="<?= h($id) ?>type" name="<?= h($name) ?>[type]" data-field="type"><?php foreach (['INTEGER','TEXT','REAL','BLOB','NUMERIC','ANY'] as $type) { ?><option<?= $value('type','TEXT') === $type ? ' selected' : '' ?>><?= h($type) ?></option><?php } ?></select></div>
-      <div class="col-sm-6 col-lg-3"><label class="form-label" for="<?= h($id) ?>default_kind">Default</label><select class="form-select" id="<?= h($id) ?>default_kind" name="<?= h($name) ?>[default_kind]" data-field="default_kind"><?php foreach (['none'=>'No default','null'=>'NULL','text'=>'Text (including empty)','number'=>'Number','CURRENT_TIMESTAMP'=>'Current timestamp (UTC)','CURRENT_DATE'=>'Current date (UTC)','CURRENT_TIME'=>'Current time (UTC)','expression'=>'SQL expression'] as $key=>$label) { ?><option value="<?= h($key) ?>"<?= $value('default_kind','none') === $key ? ' selected' : '' ?>><?= h($label) ?></option><?php } ?></select></div>
+      <div class="col-sm-6 col-lg-2"><label class="form-label" for="<?= h($id) ?>type">Type</label><select class="form-select" id="<?= h($id) ?>type" name="<?= h($name) ?>[type]" data-field="type"><?php foreach ($types as $type) { ?><option<?= $value('type','TEXT') === $type ? ' selected' : '' ?>><?= h($type) ?></option><?php } ?></select></div>
+      <div class="col-sm-6 col-lg-3"><label class="form-label" for="<?= h($id) ?>default_kind">Default</label><select class="form-select" id="<?= h($id) ?>default_kind" name="<?= h($name) ?>[default_kind]" data-field="default_kind"><?php foreach ($defaults as $key=>$label) { ?><option value="<?= h($key) ?>"<?= $value('default_kind','none') === $key ? ' selected' : '' ?>><?= h($label) ?></option><?php } ?></select></div>
       <div class="col-sm-6 col-lg-3"><label class="form-label" for="<?= h($id) ?>default_value">Default value</label><input class="form-control" id="<?= h($id) ?>default_value" name="<?= h($name) ?>[default_value]" value="<?= h($value('default_value')) ?>" data-field="default_value" maxlength="4096"></div>
-      <div class="col-12 d-flex flex-wrap gap-3"><?php foreach (['primary'=>'Primary key','not_null'=>'NOT NULL','unique'=>'UNIQUE','auto_increment'=>'AUTOINCREMENT'] as $key=>$label) { ?><label class="d-flex align-items-center gap-2 py-2"><input class="form-check-input mt-0" type="checkbox" name="<?= h($name) ?>[<?= h($key) ?>]" value="1" data-field="<?= h($key) ?>"<?= $value($key) === '1' ? ' checked' : '' ?>><?= h($label) ?></label><?php } ?></div>
+      <div class="col-12 d-flex flex-wrap gap-3"><?php foreach ($flags as $key=>$label) { ?><label class="d-flex align-items-center gap-2 py-2"><input class="form-check-input mt-0" type="checkbox" name="<?= h($name) ?>[<?= h($key) ?>]" value="1" data-field="<?= h($key) ?>"<?= $value($key) === '1' ? ' checked' : '' ?>><?= h($label) ?></label><?php } ?></div>
+    <?php if (!$adding) { ?>
     </div><details class="mt-2"<?= $value('check') !== '' || $value('ref_table') !== '' || $value('collation') !== '' ? ' open' : '' ?>><summary class="py-2 text-primary">More constraints: CHECK, collation, foreign key</summary><div class="row g-3 mt-0">
+    <?php } ?>
       <div class="col-sm-4"><label class="form-label" for="<?= h($id) ?>collation">Collation</label><select class="form-select" id="<?= h($id) ?>collation" name="<?= h($name) ?>[collation]"><?php foreach ([''=>'Default (BINARY)','BINARY'=>'BINARY','NOCASE'=>'NOCASE (ASCII)','RTRIM'=>'RTRIM'] as $key=>$label) { ?><option value="<?= h($key) ?>"<?= $value('collation') === $key ? ' selected' : '' ?>><?= h($label) ?></option><?php } ?></select></div>
+    <?php if ($adding) { ?>
+      <div class="col-sm-8 align-self-end form-text">SQLite appends this column. Existing rows get its default, or NULL if omitted. NOT NULL requires a text or numeric default.<?= $strict ? ' For STRICT tables, match the default to the type.' : '' ?></div>
+    </div>
+    <?php } else { ?>
       <div class="col-sm-8"><label class="form-label" for="<?= h($id) ?>check">CHECK expression (optional)</label><input class="form-control code" id="<?= h($id) ?>check" name="<?= h($name) ?>[check]" value="<?= h($value('check')) ?>" placeholder="e.g. amount &gt;= 0" maxlength="4096"></div>
       <div class="col-sm-6"><label class="form-label" for="<?= h($id) ?>ref_table">Referenced table</label><select class="form-select" id="<?= h($id) ?>ref_table" name="<?= h($name) ?>[ref_table]" data-field="ref_table"><option value="">No foreign key</option><?php $names = array_keys($targets); if ($value('ref_table') !== '' && !in_array($value('ref_table'),$names,true)) $names[] = $value('ref_table'); foreach ($names as $table) { ?><option value="<?= h($table) ?>"<?= $value('ref_table') === (string)$table ? ' selected' : '' ?>><?= h($table) ?></option><?php } ?></select></div>
       <div class="col-sm-6"><label class="form-label" for="<?= h($id) ?>ref_column">Referenced column</label><select class="form-select" id="<?= h($id) ?>ref_column" name="<?= h($name) ?>[ref_column]" data-field="ref_column"><option value="">Choose a column</option><?php $names = $targets[$value('ref_table')] ?? []; if ($value('ref_column') !== '' && !in_array($value('ref_column'),$names,true)) $names[] = $value('ref_column'); foreach ($names as $column) { ?><option value="<?= h($column) ?>"<?= $value('ref_column') === $column ? ' selected' : '' ?>><?= h($column) ?></option><?php } ?></select></div>
       <?php foreach (['on_delete'=>'On delete','on_update'=>'On update'] as $key=>$label) { ?><div class="col-sm-6"><label class="form-label" for="<?= h($id . $key) ?>"><?= h($label) ?></label><select class="form-select" id="<?= h($id . $key) ?>" name="<?= h($name) ?>[<?= h($key) ?>]"><?php foreach (['NO ACTION','RESTRICT','CASCADE','SET NULL','SET DEFAULT'] as $action) { ?><option<?= $value($key,'NO ACTION') === $action ? ' selected' : '' ?>><?= h($action) ?></option><?php } ?></select></div><?php } ?>
       <div class="col-12 form-text">Foreign keys reference one PRIMARY KEY or table-declared UNIQUE column. Composite foreign keys and additional index definitions can be created with SQL.</div>
-    </div></details></div>
+    </div></details>
+    <?php } ?>
+    </div>
   </section><?php
 }
 
